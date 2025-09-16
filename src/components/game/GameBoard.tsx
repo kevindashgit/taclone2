@@ -2,7 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, StyleSheet, Dimensions, Text } from 'react-native';
 import { GestureHandlerRootView, Gesture, GestureDetector } from 'react-native-gesture-handler';
-import Animated, { useSharedValue, useAnimatedStyle, withTiming } from 'react-native-reanimated';
+import Animated, { useSharedValue, useAnimatedStyle, withTiming, runOnJS } from 'react-native-reanimated';
 import { DEFAULT_GAME_CONFIG as GAME_CONFIG, COLOR_MAP, BLOCK_COLORS } from '../../utils/constants';
 import type { Block } from '../../engine/types';
 
@@ -42,6 +42,41 @@ const GameBoard: React.FC = () => {
   const dragCol = useRef<number>(-1);
   const fingerX = useSharedValue(0);
   const fingerY = useSharedValue(0);
+  // Mirror drag indices in shared values for worklet-safe usage
+  const dragRowSV = useSharedValue(-1);
+  const dragColSV = useSharedValue(-1);
+
+  // JS helpers that can be invoked from worklets using runOnJS
+  const startDragJS = (row: number, col: number) => {
+    const g = gridRef.current;
+    if (!g[row] || !g[row][col]) return;
+    const block = g[row][col];
+    setDraggedKey(block.id);
+    dragRow.current = row;
+    dragCol.current = col;
+    setDragging(true);
+  };
+
+  const swapCellsJS = (aRow: number, aCol: number, bRow: number, bCol: number) => {
+    if (aRow === bRow && aCol === bCol) return;
+    setGrid(prev => {
+      const next = prev.map(r => r.slice());
+      const temp = next[aRow][aCol];
+      const other = next[bRow][bCol];
+      next[aRow][aCol] = { ...other, row: aRow, col: aCol };
+      next[bRow][bCol] = { ...temp, row: bRow, col: bCol };
+      return next;
+    });
+    dragRow.current = bRow;
+    dragCol.current = bCol;
+  };
+
+  const endDragJS = () => {
+    setDragging(false);
+    setDraggedKey(null);
+    dragRow.current = -1;
+    dragCol.current = -1;
+  };
 
   // Precompute helpers
   const boardSize = useMemo(() => ({
@@ -81,15 +116,12 @@ const GameBoard: React.FC = () => {
     .onBegin((e) => {
       // Start drag from touched cell
       const { row, col } = getCellFromPoint(e.x, e.y);
-      const g = gridRef.current;
-      if (row < 0 || row >= g.length || col < 0 || col >= g[0].length) return;
-      const block = g[row][col];
-      if (!block) return;
-      setDraggedKey(block.id);
-      dragRow.current = row;
-      dragCol.current = col;
+      // Bounds check in worklet-friendly way using constants
+      if (row < 0 || row >= GAME_CONFIG.gridHeight || col < 0 || col >= GAME_CONFIG.gridWidth) return;
+      dragRowSV.value = row;
+      dragColSV.value = col;
       isDragging.value = true;
-      setDragging(true);
+      runOnJS(startDragJS)(row, col);
       fingerX.value = e.x;
       // lock vertical finger to row center
       fingerY.value = row * ACTUAL_BLOCK_SIZE + ACTUAL_BLOCK_SIZE / 2;
@@ -97,28 +129,23 @@ const GameBoard: React.FC = () => {
     .onUpdate((e) => {
       fingerX.value = e.x;
       // keep vertical position locked to start row
-      fingerY.value = dragRow.current * ACTUAL_BLOCK_SIZE + ACTUAL_BLOCK_SIZE / 2;
+      fingerY.value = dragRowSV.value * ACTUAL_BLOCK_SIZE + ACTUAL_BLOCK_SIZE / 2;
       // Determine which cell the finger is currently over (row-locked)
-      const { row: targetRow, col: targetCol } = getCellFromXWithRow(e.x, dragRow.current);
-      if (targetCol !== dragCol.current) {
-        console.log('Swap');
-        // Swap dragged block with the block in the target cell
-        swapCells({ row: dragRow.current, col: dragCol.current }, { row: targetRow, col: targetCol });
-        dragRow.current = targetRow;
-        dragCol.current = targetCol;
-      } else {
-        console.log('No swap');
+      const { row: targetRow, col: targetCol } = getCellFromXWithRow(e.x, dragRowSV.value);
+      if (targetCol !== dragColSV.value) {
+        // perform swap on JS thread and update shared indices
+        runOnJS(swapCellsJS)(dragRowSV.value, dragColSV.value, targetRow, targetCol);
+        dragRowSV.value = targetRow;
+        dragColSV.value = targetCol;
       }
     })
     .onEnd(() => {
       isDragging.value = false;
-      setDragging(false);
-      setDraggedKey(null);
+      runOnJS(endDragJS)();
     })
     .onFinalize(() => {
       isDragging.value = false;
-      setDragging(false);
-      setDraggedKey(null);
+      runOnJS(endDragJS)();
     })
   , []);
 
