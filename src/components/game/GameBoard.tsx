@@ -1,5 +1,5 @@
 // src/components/game/GameBoard.tsx
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback, useReducer } from 'react';
 import { View, StyleSheet, Dimensions, Text } from 'react-native';
 import { GestureHandlerRootView, Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, { useSharedValue, useAnimatedStyle, withTiming, runOnJS } from 'react-native-reanimated';
@@ -8,7 +8,7 @@ import type { Block } from '../../engine/types';
 
 const { width: screenWidth } = Dimensions.get('window');
 const BOARD_PADDING = 20;
-const BOARD_WIDTH = Math.min(screenWidth - BOARD_PADDING * 2, GAME_CONFIG.gridWidth * GAME_CONFIG.blockSize );
+const BOARD_WIDTH = Math.min(screenWidth - BOARD_PADDING * 2, GAME_CONFIG.gridWidth * GAME_CONFIG.blockSize);
 const ACTUAL_BLOCK_SIZE = BOARD_WIDTH / GAME_CONFIG.gridWidth;
 
 // Generate initial grid
@@ -30,124 +30,271 @@ const generateInitialGrid = (): Block[][] => {
 };
 
 const GameBoard: React.FC = () => {
-  const [grid, setGrid] = useState<Block[][]>(generateInitialGrid);
-  const gridRef = useRef(grid);
-  useEffect(() => { gridRef.current = grid; }, [grid]);
+  // Separate visual state from logical state
+  const stableGridRef = useRef<Block[][]>(generateInitialGrid());
+  const [visualGrid, setVisualGrid] = useState<Block[][]>(() => 
+    stableGridRef.current.map(row => row.map(block => ({ ...block })))
+  );
+  
+  const dragStateRef = useRef({
+    isDragging: false,
+    draggedKey: null as string | null,
+    dragRow: -1,
+    dragCol: -1,
+  });
 
-  // Drag state (simplified)
-  const isDragging = useSharedValue(false);
-  const [dragging, setDragging] = useState(false);
+  // UI state for rendering
   const [draggedKey, setDraggedKey] = useState<string | null>(null);
-  const dragRow = useRef<number>(-1);
-  const dragCol = useRef<number>(-1);
-  const fingerX = useSharedValue(0);
-  const fingerY = useSharedValue(0);
-  // Mirror drag indices in shared values for worklet-safe usage
+  const [dragging, setDragging] = useState(false);
+
+  // Shared values for gesture tracking
   const dragRowSV = useSharedValue(-1);
   const dragColSV = useSharedValue(-1);
+  const lastSwapColSV = useSharedValue(-1);
+  const fingerX = useSharedValue(0);
+  const fingerY = useSharedValue(0);
+  const isDragging = useSharedValue(false);
 
-  // JS helpers that can be invoked from worklets using runOnJS
-  const startDragJS = (row: number, col: number) => {
-    const g = gridRef.current;
-    if (!g[row] || !g[row][col]) return;
-    const block = g[row][col];
+  // Queue for visual updates to apply after gesture ends
+  const visualUpdateQueue = useRef<(() => void)[]>([]);
+
+  // Stable callback that swaps in logical grid but queues visual updates
+  const swapCellsJS = useCallback((fromRow: number, fromCol: number, toRow: number, toCol: number) => {
+    console.log('🔄 LOGICAL SWAP:', fromRow, fromCol, '→', toRow, toCol);
+    
+    if (fromRow === toRow && fromCol === toCol) {
+      console.log('⚠️ Same position, skipping swap');
+      return;
+    }
+    
+    if (fromRow !== toRow) {
+      console.log('⚠️ Row mismatch, skipping swap');
+      return;
+    }
+
+    const grid = stableGridRef.current;
+    
+    // Bounds check
+    if (!grid[fromRow] || !grid[toRow] || 
+        fromCol < 0 || fromCol >= grid[fromRow].length ||
+        toCol < 0 || toCol >= grid[toRow].length) {
+      console.log('❌ Invalid bounds for swap');
+      return;
+    }
+
+    // Get the blocks
+    const temp = grid[fromRow][fromCol];
+    const other = grid[toRow][toCol];
+    
+    console.log('🔀 Swapping in logical grid:', temp?.color, 'with', other?.color);
+    
+    // Update block positions in logical grid
+    if (temp) {
+      temp.row = toRow;
+      temp.col = toCol;
+    }
+    if (other) {
+      other.row = fromRow;
+      other.col = fromCol;
+    }
+    
+    // Perform the swap in logical grid
+    grid[fromRow][fromCol] = other;
+    grid[toRow][toCol] = temp;
+    
+    // Update drag tracking
+    dragStateRef.current.dragCol = toCol;
+    
+    // 🔑 QUEUE visual update instead of applying immediately
+    const visualUpdate = () => {
+      console.log('📺 Applying queued visual update');
+      setVisualGrid(grid.map(row => row.map(block => ({ ...block }))));
+    };
+    
+    visualUpdateQueue.current.push(visualUpdate);
+    
+    console.log('✅ Logical swap completed (visual queued)');
+  }, []);
+
+  // Apply all queued visual updates when drag ends
+  const applyQueuedVisualUpdates = useCallback(() => {
+    console.log('🎬 Applying', visualUpdateQueue.current.length, 'queued visual updates');
+    visualUpdateQueue.current.forEach(update => update());
+    visualUpdateQueue.current = [];
+  }, []);
+
+  const startDragJS = useCallback((row: number, col: number) => {
+    console.log('🎯 Starting drag at:', row, col);
+    
+    if (row < 0 || row >= GAME_CONFIG.gridHeight || col < 0 || col >= GAME_CONFIG.gridWidth) {
+      console.log('❌ Invalid drag position');
+      return;
+    }
+    
+    const grid = stableGridRef.current;
+    const block = grid[row]?.[col];
+    if (!block) {
+      console.log('❌ No block found at', row, col);
+      return;
+    }
+    
+    console.log('✅ Dragging block:', block.id, block.color);
+    
+    // Clear any queued updates from previous drag
+    visualUpdateQueue.current = [];
+    
+    // Update stable refs
+    dragStateRef.current = {
+      isDragging: true,
+      draggedKey: block.id,
+      dragRow: row,
+      dragCol: col,
+    };
+    
+    // Update UI state
     setDraggedKey(block.id);
-    dragRow.current = row;
-    dragCol.current = col;
     setDragging(true);
-  };
+  }, []);
 
-  const swapCellsJS = (aRow: number, aCol: number, bRow: number, bCol: number) => {
-    if (aRow === bRow && aCol === bCol) return;
-    setGrid(prev => {
-      const next = prev.map(r => r.slice());
-      const temp = next[aRow][aCol];
-      const other = next[bRow][bCol];
-      next[aRow][aCol] = { ...other, row: aRow, col: aCol };
-      next[bRow][bCol] = { ...temp, row: bRow, col: bCol };
-      return next;
-    });
-    dragRow.current = bRow;
-    dragCol.current = bCol;
-  };
-
-  const endDragJS = () => {
+  const endDragJS = useCallback(() => {
+    console.log('🏁 Ending drag - applying queued updates');
+    
+    // Apply all queued visual updates now that gesture is done
+    applyQueuedVisualUpdates();
+    
+    // Update stable refs
+    dragStateRef.current = {
+      isDragging: false,
+      draggedKey: null,
+      dragRow: -1,
+      dragCol: -1,
+    };
+    
+    // Update UI state
     setDragging(false);
     setDraggedKey(null);
-    dragRow.current = -1;
-    dragCol.current = -1;
-  };
+  }, [applyQueuedVisualUpdates]);
 
-  // Precompute helpers
-  const boardSize = useMemo(() => ({
-    width: BOARD_WIDTH,
-    height: GAME_CONFIG.gridHeight * ACTUAL_BLOCK_SIZE,
-  }), []);
-
-  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
-
-  const getCellFromPoint = (x: number, y: number) => {
-    const col = clamp(Math.floor(x / ACTUAL_BLOCK_SIZE), 0, GAME_CONFIG.gridWidth - 1);
-    const row = clamp(Math.floor(y / ACTUAL_BLOCK_SIZE), 0, GAME_CONFIG.gridHeight - 1);
-    return { row, col };
-  };
-
-  // Row-locked helper: convert an x coordinate to a cell using a fixed row
-  const getCellFromXWithRow = (x: number, fixedRow: number) => {
-    const col = clamp(Math.floor(x / ACTUAL_BLOCK_SIZE), 0, GAME_CONFIG.gridWidth - 1);
-    const row = clamp(fixedRow, 0, GAME_CONFIG.gridHeight - 1);
-    return { row, col };
-  };
-
-  const swapCells = (a: { row: number; col: number }, b: { row: number; col: number }) => {
-    if (a.row === b.row && a.col === b.col) return;
-    setGrid(prev => {
-      const next = prev.map(r => r.slice());
-      const temp = next[a.row][a.col];
-      const other = next[b.row][b.col];
-      // swap
-      next[a.row][a.col] = { ...other, row: a.row, col: a.col };
-      next[b.row][b.col] = { ...temp, row: b.row, col: b.col };
-      return next;
-    });
-  };
-
+  // Create the pan gesture with comprehensive debugging
   const pan = useMemo(() => Gesture.Pan()
     .onBegin((e) => {
-      // Start drag from touched cell
-      const { row, col } = getCellFromPoint(e.x, e.y);
-      // Bounds check in worklet-friendly way using constants
-      if (row < 0 || row >= GAME_CONFIG.gridHeight || col < 0 || col >= GAME_CONFIG.gridWidth) return;
-      dragRowSV.value = row;
-      dragColSV.value = col;
+      'worklet';
+      console.log('🟢 === GESTURE BEGIN ===', {
+        timestamp: Date.now(),
+        x: e.x,
+        y: e.y,
+        isDragging: isDragging.value
+      });
+      
+      // Calculate which cell was touched
+      const col = Math.floor(e.x / ACTUAL_BLOCK_SIZE);
+      const row = Math.floor(e.y / ACTUAL_BLOCK_SIZE);
+      
+      // Clamp to bounds
+      const clampedRow = Math.max(0, Math.min(GAME_CONFIG.gridHeight - 1, row));
+      const clampedCol = Math.max(0, Math.min(GAME_CONFIG.gridWidth - 1, col));
+      
+      console.log('📍 Cell:', { row: clampedRow, col: clampedCol });
+      
+      // Store in shared values for worklet access
+      dragRowSV.value = clampedRow;
+      dragColSV.value = clampedCol;
+      lastSwapColSV.value = clampedCol;
+      
       isDragging.value = true;
-      runOnJS(startDragJS)(row, col);
       fingerX.value = e.x;
-      // lock vertical finger to row center
-      fingerY.value = row * ACTUAL_BLOCK_SIZE + ACTUAL_BLOCK_SIZE / 2;
+      fingerY.value = clampedRow * ACTUAL_BLOCK_SIZE + ACTUAL_BLOCK_SIZE / 2;
+      
+      runOnJS(startDragJS)(clampedRow, clampedCol);
     })
     .onUpdate((e) => {
+      'worklet';
+      console.log('🔄 UPDATE:', {
+        timestamp: Date.now(),
+        x: e.x,
+        y: e.y,
+        isDragging: isDragging.value,
+        dragRowSV: dragRowSV.value,
+        lastSwapCol: lastSwapColSV.value
+      });
+      
+      if (!isDragging.value || dragRowSV.value < 0) {
+        console.log('⚠️ SKIPPING UPDATE - not dragging or invalid row');
+        return;
+      }
+      
       fingerX.value = e.x;
-      // keep vertical position locked to start row
       fingerY.value = dragRowSV.value * ACTUAL_BLOCK_SIZE + ACTUAL_BLOCK_SIZE / 2;
-      // Determine which cell the finger is currently over (row-locked)
-      const { row: targetRow, col: targetCol } = getCellFromXWithRow(e.x, dragRowSV.value);
-      if (targetCol !== dragColSV.value) {
-        // perform swap on JS thread and update shared indices
-        runOnJS(swapCellsJS)(dragRowSV.value, dragColSV.value, targetRow, targetCol);
-        dragRowSV.value = targetRow;
-        dragColSV.value = targetCol;
+      
+      // Calculate target column
+      const targetCol = Math.floor(e.x / ACTUAL_BLOCK_SIZE);
+      const clampedTargetCol = Math.max(0, Math.min(GAME_CONFIG.gridWidth - 1, targetCol));
+      
+      console.log('📐 Target column calc:', { 
+        rawX: e.x, 
+        blockSize: ACTUAL_BLOCK_SIZE,
+        targetCol, 
+        clampedTargetCol,
+        lastSwapCol: lastSwapColSV.value
+      });
+      
+      // Only swap if we've moved to a different column
+      if (clampedTargetCol !== lastSwapColSV.value) {
+        console.log('🔀 SWAPPING:', lastSwapColSV.value, '→', clampedTargetCol);
+        
+        runOnJS(swapCellsJS)(
+          dragRowSV.value, 
+          lastSwapColSV.value, 
+          dragRowSV.value, 
+          clampedTargetCol
+        );
+        
+        // Update tracking
+        dragColSV.value = clampedTargetCol;
+        lastSwapColSV.value = clampedTargetCol;
       }
     })
-    .onEnd(() => {
+    .onEnd((e) => {
+      'worklet';
+      console.log('🔴 === GESTURE END ===', {
+        timestamp: Date.now(),
+        x: e.x,
+        y: e.y,
+        isDragging: isDragging.value,
+        reason: 'User lifted finger or gesture cancelled'
+      });
       isDragging.value = false;
+      dragRowSV.value = -1;
+      dragColSV.value = -1;
+      lastSwapColSV.value = -1;
       runOnJS(endDragJS)();
     })
-    .onFinalize(() => {
+    .onFinalize((e) => {
+      'worklet';
+      console.log('🟡 === GESTURE FINALIZE ===', {
+        timestamp: Date.now(),
+        isDragging: isDragging.value,
+        reason: 'Gesture system cleanup'
+      });
       isDragging.value = false;
+      dragRowSV.value = -1;
+      dragColSV.value = -1;
+      lastSwapColSV.value = -1;
       runOnJS(endDragJS)();
     })
-  , []);
+    .onTouchesDown((e) => {
+      'worklet';
+      console.log('👇 TOUCHES DOWN:', e.numberOfTouches);
+    })
+    .onTouchesUp((e) => {
+      'worklet';
+      console.log('👆 TOUCHES UP:', e.numberOfTouches);
+    })
+    .onTouchesCancelled((e) => {
+      'worklet';
+      console.log('❌ TOUCHES CANCELLED:', e.numberOfTouches);
+    })
+  , [startDragJS, swapCellsJS, endDragJS]);
 
   // Floating dragged block style
   const floatingStyle = useAnimatedStyle(() => {
@@ -157,60 +304,84 @@ const GameBoard: React.FC = () => {
       top: fingerY.value - ACTUAL_BLOCK_SIZE / 2,
       width: ACTUAL_BLOCK_SIZE,
       height: ACTUAL_BLOCK_SIZE,
-      transform: [{ scale: withTiming(isDragging.value ? 1.06 : 1, { duration: 100 }) }],
-      opacity: withTiming(isDragging.value ? 0.9 : 0, { duration: 80 }),
-      zIndex: 50,
-      pointerEvents: 'none',
-    } as any;
+      transform: [{ scale: withTiming(isDragging.value ? 1.1 : 1, { duration: 150 }) }],
+      opacity: withTiming(isDragging.value ? 0.9 : 0, { duration: 100 }),
+      zIndex: 1000,
+      pointerEvents: 'none' as const,
+    };
   });
 
-  // Helper: render a block at its cell unless it's the dragged block
-  const renderBlock = (block: Block) => {
+  // Board size calculation
+  const boardSize = useMemo(() => ({
+    width: BOARD_WIDTH,
+    height: GAME_CONFIG.gridHeight * ACTUAL_BLOCK_SIZE,
+  }), []);
+
+  // Render a single block using the VISUAL grid (not logical grid during drag)
+  const renderBlock = useCallback((block: Block) => {
     const isDraggedBlock = dragging && draggedKey === block.id;
-    const style = {
-      position: 'absolute' as const,
-      left: block.col * ACTUAL_BLOCK_SIZE,
-      top: block.row * ACTUAL_BLOCK_SIZE,
-      width: ACTUAL_BLOCK_SIZE,
-      height: ACTUAL_BLOCK_SIZE,
-    };
-    if (isDraggedBlock) return null; // skip cell render; floating will show it
+    
     return (
-      <View key={block.id} style={style}>
+      <View
+        key={block.id}
+        style={{
+          position: 'absolute',
+          left: block.col * ACTUAL_BLOCK_SIZE,
+          top: block.row * ACTUAL_BLOCK_SIZE,
+          width: ACTUAL_BLOCK_SIZE,
+          height: ACTUAL_BLOCK_SIZE,
+          opacity: isDraggedBlock ? 0.3 : 1,
+        }}
+      >
         <View style={[styles.blockInner, { backgroundColor: COLOR_MAP[block.color] }]}>
-          <Text style={styles.blockText}>{block.color[0].toUpperCase()}</Text>
+          <Text style={[styles.blockText, { fontSize: ACTUAL_BLOCK_SIZE * 0.25 }]}>
+            {block.color[0].toUpperCase()}
+          </Text>
+          {/* Debug coordinates */}
+          <Text style={styles.debugText}>
+            {block.row},{block.col}
+          </Text>
         </View>
       </View>
     );
-  };
+  }, [dragging, draggedKey]);
 
+  // Find the currently dragged block from LOGICAL grid (for floating block)
   const draggedBlock = useMemo(() => {
     if (!draggedKey) return null;
-    for (let r = 0; r < grid.length; r++) {
-      for (let c = 0; c < grid[r].length; c++) {
-        const b = grid[r][c];
-        if (b.id === draggedKey) return b;
+    const grid = stableGridRef.current; // Use logical grid for floating block
+    for (const row of grid) {
+      for (const block of row) {
+        if (block.id === draggedKey) return block;
       }
     }
     return null;
-  }, [grid, draggedKey]);
+  }, [draggedKey]); // Only depend on draggedKey, not grid changes
 
   return (
     <GestureHandlerRootView style={styles.container}>
       <View style={styles.header}>
         <Text style={styles.title}>Tetris Attack Clone</Text>
-        <Text style={styles.subtitle}>Drag to move a block and continuously swap across cells</Text>
+        <Text style={styles.subtitle}>Drag horizontally to swap blocks continuously</Text>
+        
+        {/* Debug info */}
+        <Text style={styles.debugInfo}>
+          Status: {dragging ? `Dragging ${draggedBlock?.color || 'unknown'}` : 'Ready'}
+        </Text>
       </View>
 
       <GestureDetector gesture={pan}>
-        <View style={[styles.board, { width: boardSize.width, height: boardSize.height }]}>
-          {grid.flat().map(renderBlock)}
+        <View style={[styles.board, boardSize]}>
+          {/* Render blocks from VISUAL grid - no changes during drag */}
+          {visualGrid.flat().map(renderBlock)}
 
-          {/* Floating dragged block */}
-          {draggedBlock && dragging && (
+          {/* Floating dragged block uses LOGICAL position */}
+          {draggedBlock && (
             <Animated.View style={floatingStyle}>
               <View style={[styles.blockInner, { backgroundColor: COLOR_MAP[draggedBlock.color] }]}>
-                <Text style={styles.blockText}>{draggedBlock.color[0].toUpperCase()}</Text>
+                <Text style={[styles.blockText, { fontSize: ACTUAL_BLOCK_SIZE * 0.25 }]}>
+                  {draggedBlock.color[0].toUpperCase()}
+                </Text>
               </View>
             </Animated.View>
           )}
@@ -218,9 +389,9 @@ const GameBoard: React.FC = () => {
       </GestureDetector>
 
       <View style={styles.instructions}>
-        <Text style={styles.instructionText}>• Tap and drag a block anywhere on the board</Text>
-        <Text style={styles.instructionText}>• As your finger crosses a cell boundary, blocks swap instantly</Text>
-        <Text style={styles.instructionText}>• This keeps interaction ultra-responsive and simple</Text>
+        <Text style={styles.instructionText}>• Tap and drag any block horizontally</Text>
+        <Text style={styles.instructionText}>• Blocks swap continuously as you move</Text>
+        <Text style={styles.instructionText}>• Check console for debug logs</Text>
       </View>
     </GestureHandlerRootView>
   );
@@ -246,6 +417,12 @@ const styles = StyleSheet.create({
     fontSize: 16,
     color: '#aaa',
     textAlign: 'center',
+    marginBottom: 8,
+  },
+  debugInfo: {
+    fontSize: 14,
+    color: '#4CAF50',
+    textAlign: 'center',
   },
   board: {
     backgroundColor: '#2a2a4e',
@@ -270,10 +447,16 @@ const styles = StyleSheet.create({
   blockText: {
     color: 'white',
     fontWeight: 'bold',
-    fontSize: ACTUAL_BLOCK_SIZE * 0.25,
     textShadowColor: '#000',
     textShadowOffset: { width: 1, height: 1 },
     textShadowRadius: 2,
+  },
+  debugText: {
+    position: 'absolute',
+    bottom: 2,
+    right: 2,
+    fontSize: 8,
+    color: 'rgba(255,255,255,0.5)',
   },
   instructions: {
     marginTop: 30,
